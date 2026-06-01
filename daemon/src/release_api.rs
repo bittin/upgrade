@@ -9,7 +9,7 @@ pub enum ApiError {
     BuildNaN(String),
 
     #[error("failed to GET release API")]
-    Get(#[from] isahc::Error),
+    Get(#[from] reqwest::Error),
 
     #[error("I/O error on reading response from release API")]
     Io(#[from] std::io::Error),
@@ -18,18 +18,18 @@ pub enum ApiError {
     Json(#[from] serde_json::Error),
 
     #[error("server returned an error status: {:?}", _0)]
-    Status(isahc::http::StatusCode),
+    Status(reqwest::StatusCode),
 }
 
 #[derive(Debug, Deserialize)]
 pub struct RawRelease {
     pub version: String,
-    pub url:     String,
-    pub size:    u64,
+    pub url: String,
+    pub size: u64,
     pub sha_sum: String,
     pub channel: String,
-    pub build:   String,
-    pub urgent:  String,
+    pub build: String,
+    pub urgent: String,
 }
 
 impl RawRelease {
@@ -45,34 +45,35 @@ impl RawRelease {
 #[derive(Debug)]
 pub struct Release {
     pub version: String,
-    pub url:     String,
-    pub size:    u64,
+    pub url: String,
+    pub size: u64,
     pub sha_sum: String,
     pub channel: String,
-    pub build:   u16,
-    pub urgent:  bool,
+    pub build: u16,
+    pub urgent: bool,
 }
 
 impl Release {
-    pub async fn get_release(version: &str, channel: &str) -> Result<Release, ApiError> {
+    pub async fn get_release(version: &str, mut channel: &str) -> Result<Release, ApiError> {
+        // Switched in 24.04 starting with ISO build 21.
+        if version != "22.04" && channel == "intel" {
+            channel = "generic";
+        }
+
         info!("checking for build {} in channel {}", version, channel);
         let url = [BASE, "builds/", version, "/", channel].concat();
 
-        let mut response = crate::misc::network_reconnect(|| async {
-            crate::misc::http_client()
-                .map_err(ApiError::Get)?
-                .get_async(&url)
-                .await
-                .map_err(ApiError::Get)
-        })
-        .await?;
+        let response = crate::misc::http_client()
+            .map_err(ApiError::Get)?
+            .get(&url)
+            .send()
+            .await
+            .map_err(ApiError::Get)?;
 
         let status = response.status();
         if !status.is_success() {
             return Err(ApiError::Status(status));
         }
-
-        use isahc::AsyncReadResponseExt;
 
         let bytes = response.bytes().await?;
 

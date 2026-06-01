@@ -6,6 +6,7 @@ pub mod systemd;
 mod errors;
 mod recovery;
 mod snapd;
+mod switchable_graphics;
 
 use self::systemd::LoaderEntry;
 
@@ -37,6 +38,13 @@ use std::{
 use systemd_boot_conf::SystemdBootConf;
 
 pub const STARTUP_UPGRADE_FILE: &str = "/pop-upgrade";
+
+/// Packages which need to be removed *before* the sources are reset to defaults
+/// and updates are applied (e.g. DKMS packages that work with the Pop!_OS kernel when
+/// installed from third-party sources, but not when installed from the Ubuntu repo).
+const REMOVE_PACKAGES_EARLY: &[&str] = &[
+    "openrazer-driver-dkms",
+];
 
 /// Packages which should be removed before upgrading.
 ///
@@ -142,15 +150,17 @@ pub enum UpgradeEvent {
     InstallingPackages = 4,
     UpdatingSourceLists = 5,
     FetchingPackagesForNewRelease = 6,
-    AttemptingLiveUpgrade = 7,
-    AttemptingSystemdUnit = 8,
-    AttemptingRecovery = 9,
-    Success = 10,
-    SuccessLive = 11,
-    Failure = 12,
-    AptFilesLocked = 13,
-    RemovingConflicts = 14,
-    Simulating = 15,
+    FetchingAdditionalPackagesForNewRelease = 7,
+    AttemptingLiveUpgrade = 8,
+    AttemptingSystemdUnit = 9,
+    AttemptingRecovery = 10,
+    Success = 11,
+    SuccessLive = 12,
+    Failure = 13,
+    AptFilesLocked = 14,
+    RemovingConflicts = 15,
+    RemovingWacomConflicts = 16,
+    Simulating = 17,
 }
 
 impl From<UpgradeEvent> for &'static str {
@@ -166,11 +176,13 @@ impl From<UpgradeEvent> for &'static str {
             }
             UpgradeEvent::Failure => "an error occurred while setting up the release upgrade",
             UpgradeEvent::FetchingPackages => "fetching updated packages for the current release",
-            UpgradeEvent::FetchingPackagesForNewRelease => "fetching packages for the new release",
+            UpgradeEvent::FetchingPackagesForNewRelease => "fetching updated packages for the new release",
+            UpgradeEvent::FetchingAdditionalPackagesForNewRelease => "fetching additional packages for the new release",
             UpgradeEvent::InstallingPackages => {
                 "ensuring that system-critical packages are installed"
             }
             UpgradeEvent::RemovingConflicts => "removing deprecated and/or conflicting packages",
+            UpgradeEvent::RemovingWacomConflicts => "replacing Surface-tailored Wacom packages with standard ones",
             UpgradeEvent::Success => "new release is ready to install",
             UpgradeEvent::SuccessLive => "new release was successfully installed",
             UpgradeEvent::UpdatingPackageLists => "updating package lists",
@@ -433,6 +445,10 @@ pub async fn upgrade<'a>(
     // Check the system and perform any repairs necessary for success.
     autorepair(version).await?;
 
+    // Remove packages that may've worked from third-party sources
+    // but will cause problems if downgraded to the built-in sources' version.
+    remove_conflicting_packages(logger, REMOVE_PACKAGES_EARLY, false).await?;
+
     info!("creating backup of source lists");
     repos::backup(version).await.map_err(ReleaseError::BackupPPAs)?;
 
@@ -453,9 +469,13 @@ pub async fn upgrade<'a>(
 
     // Ensure packages are not newer than what's in the repositories.
     downgrade_packages().await?;
+    
+    // Replace problematic Wacom packages with supported ones.
+    remove_wacom_packages(logger).await?;
 
-    // Remove packages that may conflict with the upgrade.
-    remove_conflicting_packages(logger).await?;
+    // Remove packages that may conflict with the upgrade,
+    // including remoteless (orphaned) packages.
+    remove_conflicting_packages(logger, REMOVE_PACKAGES, true).await?;
 
     (logger)(UpgradeEvent::InstallingPackages);
     install_essential_packages().await?;
@@ -469,9 +489,13 @@ pub async fn upgrade<'a>(
     release_upgrade(logger, from, to).await.map_err(ReleaseError::Check)?;
 
     // Update lists and fetch packages for the new release.
-    fetch_new_release_packages(logger, fetch, from).await?;
+    fetch_new_release_packages(logger, fetch, from, to).await?;
 
-    // Remove packages that are orphaned in the new release
+    // Reset system76-power modprobe configurations to the system defaults.
+    _ = switchable_graphics::reset_to_default();
+    
+    // Reset the user shell to /bin/bash in case the shell was removed in upgrade
+    _ = logins::reset_shell();
 
     if let Err(why) = crate::gnome_extensions::disable() {
         error!(
@@ -538,6 +562,27 @@ async fn downgrade_packages() -> Result<(), ReleaseError> {
             }
             info!("ansible is not installed, so ansible-core will be downgraded");
         }
+        
+        // dotnet-sdk-8.0 depends on dotnet-host in Microsoft's repository,
+        // but dotnet-sdk-8.0 conflicts with dotnet-host in the Ubuntu repository.
+        // If both are installed, the're probably installed from the Microsoft repository,
+        // and the latter must be removed before the former's downgraded.
+        // (Need to check for this on dotnet-host since it's earlier than dotnet-sdk-8.0 alphabetically.)
+        if package.contains("dotnet-host") {
+            info!("dotnet-host is to be downgraded");
+            for (package, _version) in &downgradable {
+                if package.eq("dotnet-sdk-8.0") {
+                    info!("dotnet-sdk-8.0 will also be downgraded, so removing dotnet-host");
+                    let mut remove_dotnet_cmd = AptGet::new().allow_downgrades().force().noninteractive();
+                        remove_dotnet_cmd.arg("remove");
+                        remove_dotnet_cmd.arg("dotnet-host");
+                        let _remove_dotnet = remove_dotnet_cmd.status().await
+                            .context("apt-get remove dotnet-host").map_err(ReleaseError::Downgrade);
+                    continue 'downgrades;
+                }
+            }
+            info!("dotnet-sdk-8.0 is not installed, so dotnet-host will be downgraded");
+        }
 
         if let Some(version) = version.split_ascii_whitespace().next() {
             cmd.arg([&package, "=", version].concat());
@@ -562,7 +607,7 @@ async fn update_package_lists() -> Result<(), ReleaseError> {
 /// Fetch apt packages and retry if network connections are changed.
 async fn fetch_current_updates(fetch: &dyn Fn(FetchEvent)) -> Result<(), ReleaseError> {
     let packages = Some(ExtraPackages::Static(CORE_PACKAGES));
-    let uris = crate::fetch::apt::fetch_uris(Shutdown::new(), packages)
+    let uris = crate::fetch::apt::fetch_uris(Shutdown::new(), packages, true)
         .await
         .map_err(ReleaseError::AptList)?;
 
@@ -581,9 +626,51 @@ async fn old_releases_workaround(version: &str, codename: Codename) -> Result<()
     Ok(())
 }
 
-async fn remove_conflicting_packages(logger: &dyn Fn(UpgradeEvent)) -> Result<(), ReleaseError> {
+async fn remove_wacom_packages(logger: &dyn Fn(UpgradeEvent)) -> Result<(), ReleaseError> {
+    // libwacom-common-surface and libwacom9-surface can't just be removed;
+    // the standard versions must be manually installed.
+    // This must be done before checking for remoteless packages,
+    // as other related packages will also be removed.
+    let mut conflicting_surface = (async {
+        let (mut child, package_stream) = 
+        DpkgQuery::new().show_installed(["libwacom-common-surface", "libwacom9-surface"]).await?;
+
+        futures_util::pin_mut!(package_stream);
+
+        let mut packages = Vec::new();
+
+        while let Some(package) = package_stream.next().await {
+            packages.push(package);
+        }
+
+        // NOTE: This is okay to fail since it just means a package is not found
+        let _ = child.wait().await;
+
+        Ok::<_, std::io::Error>(packages)
+    })
+    .await
+    .context("check for known-conflicting Wacom/Surface packages")
+    .map_err(ReleaseError::ConflictRemoval)?;
+    
+    if !conflicting_surface.is_empty() {
+        apt_lock_wait().await;
+        (logger)(UpgradeEvent::RemovingWacomConflicts);
+        let mut apt_get = crate::misc::apt_get();
+
+        apt_get.arg("--auto-remove");
+        apt_get
+            .install(["libwacom-common", "libwacom9"])
+            .await
+            .context("conflict removal (libwacom Surface packages)")
+            .map_err(ReleaseError::ConflictRemoval)?;
+    }
+    
+    Ok(())
+}
+
+async fn remove_conflicting_packages(logger: &dyn Fn(UpgradeEvent), packages: &[&str], remoteless: bool) -> Result<(), ReleaseError> {    
     let mut conflicting = (async {
-        let (mut child, package_stream) = DpkgQuery::new().show_installed(REMOVE_PACKAGES).await?;
+        let (mut child, package_stream) = DpkgQuery::new().show_installed(packages).await?;
 
         futures_util::pin_mut!(package_stream);
 
@@ -602,12 +689,14 @@ async fn remove_conflicting_packages(logger: &dyn Fn(UpgradeEvent)) -> Result<()
     .context("check for known-conflicting packages")
     .map_err(ReleaseError::ConflictRemoval)?;
 
-    // Add packages which have no remote to the conflict list
-    if let Ok(mut packages) = apt_cmd::apt::remoteless_packages().await {
-        // Add exemptions for specific packages that we know to be safe.
-        packages.retain(|name| name != "sentinelagent");
-        // Add the packages that remain to our list of conflicting packages for removal.
-        conflicting.extend_from_slice(&packages);
+    if remoteless {
+        // Add packages which have no remote to the conflict list
+        if let Ok(mut packages) = apt_cmd::apt::remoteless_packages().await {
+            // Add exemptions for specific packages that we know to be safe.
+            packages.retain(|name| name != "sentinelagent");
+            // Add the packages that remain to our list of conflicting packages for removal.
+            conflicting.extend_from_slice(&packages);
+        }
     }
 
     if !conflicting.is_empty() {
@@ -673,10 +762,27 @@ async fn attempt_fetch<'a>(
     logger: &'a dyn Fn(UpgradeEvent),
     fetch: &'a dyn Fn(FetchEvent),
 ) -> RelResult<()> {
-    info!("fetching packages for the new release");
+    info!("fetching updated packages for the new release");
     (*logger)(UpgradeEvent::FetchingPackagesForNewRelease);
 
-    let uris = crate::fetch::apt::fetch_uris(shutdown.clone(), None)
+    let uris = crate::fetch::apt::fetch_uris(shutdown.clone(), None, true)
+        .await
+        .map_err(ReleaseError::AptList)?;
+
+    apt_fetch(shutdown.clone(), uris, fetch).await
+}
+
+async fn additional_fetch<'a>(
+    shutdown: &Shutdown<()>,
+    logger: &'a dyn Fn(UpgradeEvent),
+    fetch: &'a dyn Fn(FetchEvent),
+    new_packages: &'static [&str],
+) -> RelResult<()> {
+    info!("fetching additional packages for the new release");
+    (*logger)(UpgradeEvent::FetchingAdditionalPackagesForNewRelease);
+
+    let packages = Some(ExtraPackages::Static(new_packages));
+    let uris = crate::fetch::apt::fetch_uris(shutdown.clone(), packages, false)
         .await
         .map_err(ReleaseError::AptList)?;
 
@@ -690,6 +796,7 @@ async fn fetch_new_release_packages<'b>(
     logger: &'b dyn Fn(UpgradeEvent),
     fetch: &'b dyn Fn(FetchEvent),
     current: &'b str,
+    to: &'b str,
 ) -> RelResult<()> {
     // Use a closure to capture any early returns due to an error.
     let updated_list_ops = || async {
@@ -699,6 +806,13 @@ async fn fetch_new_release_packages<'b>(
         AptGet::new().noninteractive().update().await.map_err(ReleaseError::ReleaseUpdate)?;
 
         attempt_fetch(&Shutdown::new(), logger, fetch).await?;
+
+        // If upgrading to 24.04, download an additional package.
+        if to == "24.04" {
+            //const NEW_PACKAGES &[&str] = &["gnome-online-accounts-gtk"];
+            //new_packages = Some(ExtraPackages::Static(NEW_PACKAGES));
+            additional_fetch(&Shutdown::new(), logger, fetch, &["gnome-online-accounts-gtk"]).await?;
+        }
 
         snapd::hold_transitional_packages().await?;
 
@@ -825,5 +939,42 @@ async fn unhold_all() {
 
             let _ = AptMark::new().unhold(&packages).await;
         }
+    }
+}
+
+mod logins {
+    use bstr::ByteSlice;
+    use std::process::{Command, Stdio};
+
+    fn login_is_disabled(user: &str) -> bool {
+        Command::new("getent")
+            .args(&["passwd", user])
+            .stdout(Stdio::piped())
+            .output()
+            .map_or(true, |output| {
+                let stdout = output.stdout.trim_end();
+                stdout.ends_with(b"/bin/false") || stdout.ends_with(b"/usr/sbin/nologin")
+            })
+    }
+    
+    /// Reset the user shell to /bin/bash in case the shell was removed in upgrade
+    pub fn reset_shell() -> anyhow::Result<()> {
+        let (uid_min, uid_max) = crate::misc::uid_min_max()?;
+    
+        for user in unsafe { uzers::all_users() } {
+            if user.uid() >= uid_min && user.uid() <= uid_max {
+                let name = user.name();
+                
+                if let Some(name) = name.to_str() {
+                    if !login_is_disabled(name) {
+                        _ = std::process::Command::new("usermod")
+                            .args(&["--shell", "/bin/bash", name])
+                            .status();
+                    }
+                }
+            }
+        }
+        
+        Ok(())
     }
 }

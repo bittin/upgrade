@@ -4,7 +4,7 @@ mod prompt;
 use self::colors::*;
 use crate::notify::notify;
 use apt_cmd::AptUpgradeEvent;
-use chrono::{TimeZone, Utc};
+use chrono::NaiveDate;
 use clap::ArgMatches;
 use num_traits::FromPrimitive;
 use pop_upgrade::{
@@ -22,7 +22,7 @@ use pop_upgrade::{
 use std::{
     convert::TryFrom,
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::Path,
 };
 use yansi::Paint;
@@ -43,7 +43,9 @@ const UPGRADE_RESULT_ERROR: &str = "release upgrade aborted";
 pub struct Client(client::Client);
 
 impl Client {
-    pub fn new() -> Result<Self, client::Error> { client::Client::new().map(Client) }
+    pub fn new() -> Result<Self, client::Error> {
+        client::Client::new().map(Client)
+    }
 
     /// Executes the recovery subcommand of the client.
     pub fn recovery(&self, matches: &ArgMatches) -> anyhow::Result<()> {
@@ -55,9 +57,15 @@ impl Client {
             Some(("upgrade", matches)) => {
                 match matches.subcommand() {
                     Some(("from-release", matches)) => {
-                        let version = matches.value_of("VERSION").unwrap_or("");
-                        let arch = matches.value_of("ARCH").unwrap_or("");
-                        let flags = if matches.is_present("next") {
+                        let version = matches
+                            .get_one::<String>("VERSION")
+                            .map(String::as_str)
+                            .unwrap_or_default();
+                        let arch = matches
+                            .get_one::<String>("ARCH")
+                            .map(String::as_str)
+                            .unwrap_or_default();
+                        let flags = if matches.get_flag("next") {
                             RecoveryReleaseFlags::NEXT
                         } else {
                             RecoveryReleaseFlags::empty()
@@ -66,7 +74,9 @@ impl Client {
                         self.recovery_upgrade_release(version, arch, flags)?;
                     }
                     Some(("from-file", matches)) => {
-                        let path = matches.value_of("PATH").expect("missing reqired PATH argument");
+                        let path = matches
+                            .get_one::<String>("PATH")
+                            .expect("missing reqired PATH argument");
 
                         let _ = self.recovery_upgrade_file(path)?;
                     }
@@ -102,7 +112,7 @@ impl Client {
             Some(("check", _)) => {
                 let (current, next, available, is_lts) = self.release_check(false)?;
 
-                if atty::is(atty::Stream::Stdout) {
+                if std::io::stdout().is_terminal() {
                     println!("Checking if {} can be upgraded to {}", current, next);
                 } else if available >= 0 {
                     if is_lts && (self.dismissed(&next) || self.dismiss_by_timestamp(&next)?) {
@@ -122,8 +132,7 @@ impl Client {
             }
             // Update the current system, without performing a release upgrade
             Some(("update", matches)) => {
-                let updates =
-                    self.fetch_updates(Vec::new(), matches.is_present("download-only"))?;
+                let updates = self.fetch_updates(Vec::new(), matches.get_flag("download-only"))?;
 
                 let client::Fetched { updates_available, completed, total } = updates;
 
@@ -138,10 +147,10 @@ impl Client {
             Some(("upgrade", matches)) => {
                 let (method, matches) = (UpgradeMethod::Offline, matches);
                 let forcing =
-                    matches.is_present("force-next") || pop_upgrade::development_releases_enabled();
+                    matches.get_flag("force-next") || pop_upgrade::development_releases_enabled();
                 let (current, next, available, _is_lts) = self.release_check(forcing)?;
 
-                if atty::is(atty::Stream::Stdout) {
+                if std::io::stdout().is_terminal() {
                     let mut buffer = String::new();
                     pintln!(
                         (color_primary("Current Release")) ": " (color_secondary(&current)) "\n"
@@ -567,7 +576,9 @@ fn notification_message(current: &str, next: &str) -> (String, String) {
                 return (
                     fomat!(
                         "Support for Pop!_OS " (current) " ends "
-                        (Utc.ymd(y as i32, m, d).format("%B %-d, %Y"))
+                        (NaiveDate::from_ymd_opt(y as i32, m, d)
+                            .expect("invalid EOL date")
+                            .format("%B %-d, %Y"))
                     ),
                     fomat!(
                         "This computer will soon stop receiving updates"
