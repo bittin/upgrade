@@ -33,11 +33,17 @@ pub mod client;
 /// Features specific to the upgrade daemon
 pub mod daemon;
 
+/// File system operations
+pub mod fs;
+
 /// Functions for determining when the OS was installed
 pub mod install;
 
 /// Miscellaneous functions used throughout the library.
 pub mod misc;
+
+/// Process operations
+pub mod process;
 
 /// Functions for upgrading the recovery partition
 pub mod recovery;
@@ -79,4 +85,6 @@ pub const VAR_LIB_DIR: &str = "/var/lib/pop-upgrade";
 pub const TRANSITIONAL_SNAPS: &str = "/var/lib/pop-upgrade/transitional_snaps";
 pub const RESTART_SCHEDULED: &str = "/var/lib/pop-upgrade/restarting";
 
-pub fn development_releases_enabled() -> bool { Path::new(DEVELOPMENT_RELEASE_FILE).exists() }
+pub fn development_releases_enabled() -> bool {
+    Path::new(DEVELOPMENT_RELEASE_FILE).exists()
+}

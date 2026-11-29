@@ -2,25 +2,23 @@ mod errors;
 mod version;
 
 use crate::daemon::SignalEvent;
-use anyhow::Context;
 use async_fetcher::{Checksum, FetchEvent, Fetcher, SumStr};
 use async_shutdown::ShutdownManager as Shutdown;
-use std::{
-    convert::TryFrom,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::convert::TryFrom;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use sys_mount::{Mount, MountFlags, Unmount, UnmountFlags};
-use tokio::{process::Command, sync::mpsc::UnboundedSender};
+use tokio::process::Command;
+use tokio::sync::mpsc::UnboundedSender;
 
-use crate::{
-    external::findmnt_uuid, release_api::Release, release_architecture::detect_arch,
-    system_environment::SystemEnvironment,
-};
+use crate::external::findmnt_uuid;
+use crate::release_api::Release;
+use crate::release_architecture::detect_arch;
+use crate::system_environment::SystemEnvironment;
 
-pub use self::{
-    errors::{RecResult, RecoveryError},
-    version::{recovery_file, version, RecoveryVersion, RecoveryVersionError, RECOVERY_VERSION},
+pub use self::errors::{RecResult, RecoveryError};
+pub use self::version::{
+    RECOVERY_VERSION, RecoveryVersion, RecoveryVersionError, recovery_file, version,
 };
 
 bitflags! {
@@ -55,7 +53,11 @@ impl From<RecoveryEvent> for &'static str {
 #[derive(Debug, Clone)]
 pub enum UpgradeMethod {
     FromFile(PathBuf),
-    FromRelease { version: Option<String>, arch: Option<String>, flags: ReleaseFlags },
+    FromRelease {
+        version: Option<String>,
+        arch: Option<String>,
+        flags: ReleaseFlags,
+    },
 }
 
 pub async fn recovery(
@@ -68,7 +70,9 @@ pub async fn recovery(
     }
 
     // Check the system and perform any repairs necessary for success.
-    crate::repair::repair().await.map_err(RecoveryError::Repair)?;
+    crate::repair::repair()
+        .await
+        .map_err(RecoveryError::Repair)?;
 
     shutdown_check(&cancel)?;
 
@@ -120,7 +124,10 @@ async fn fetch_iso<P: AsRef<Path>>(
     recovery_path: P,
 ) -> RecResult<Option<(Box<str>, u16)>> {
     let recovery_path = recovery_path.as_ref();
-    info!("fetching ISO to upgrade recovery partition at {}", recovery_path.display());
+    info!(
+        "fetching ISO to upgrade recovery partition at {}",
+        recovery_path.display()
+    );
     emit_recovery_event(&sender, RecoveryEvent::Fetching);
 
     if !recovery_path.exists() {
@@ -132,28 +139,34 @@ async fn fetch_iso<P: AsRef<Path>>(
         return Err(RecoveryError::EfiNotFound);
     }
 
-    let recovery_uuid =
-        findmnt_uuid(recovery_path).await.context("cannot find UUID of recover partition")?;
+    let recovery_uuid = findmnt_uuid(recovery_path)
+        .await
+        .ok()
+        .ok_or(RecoveryError::FindUuid)?;
 
     let casper = ["casper-", &recovery_uuid].concat();
     let recovery = ["Recovery-", &recovery_uuid].concat();
     let efi_recovery = efi_path.join(&recovery);
 
     // TODO: Create recovery entry if it is missing
-    std::fs::create_dir_all(&efi_recovery).context("failed to create recovery entry directory")?;
+    std::fs::create_dir_all(&efi_recovery).map_err(RecoveryError::CreateRecoveryDir)?;
 
     let (build, version, iso) = match action {
-        UpgradeMethod::FromRelease { ref version, ref arch, .. } => {
+        UpgradeMethod::FromRelease { version, arch, .. } => {
             let version_ = version.as_ref().map(String::as_str);
             let arch = arch.as_ref().map(String::as_str);
 
-            let (version, build) =
-                crate::release::check::current(version_).await.context("no build available")?;
+            let (version, build) = crate::release::check::current(version_)
+                .await
+                .map_err(RecoveryError::ReleaseCheckCurrent)?;
 
             shutdown_check(&cancel)?;
 
             if verify(&version, build) {
-                info!("recovery partition is already upgraded to {}b{}", version, build);
+                info!(
+                    "recovery partition is already upgraded to {}b{}",
+                    version, build
+                );
                 return Ok(None);
             }
 
@@ -162,7 +175,7 @@ async fn fetch_iso<P: AsRef<Path>>(
             let cancel = cancel.clone();
 
             // Fetch the latest ISO from the release repository.
-            let iso = (|| async {
+            let iso = async {
                 let arch = match arch {
                     Some(arch) => arch,
                     None => detect_arch()?,
@@ -170,8 +183,12 @@ async fn fetch_iso<P: AsRef<Path>>(
 
                 shutdown_check(&cancel)?;
 
-                let release =
-                    Release::get_release(&version, arch).await.map_err(RecoveryError::ApiError)?;
+                let release = Release::get_release(&version, arch)
+                    .await
+                    .map_err(|source| RecoveryError::ReleaseCheck {
+                        source,
+                        version: version.as_ref().to_owned(),
+                    })?;
 
                 shutdown_check(&cancel)?;
 
@@ -186,12 +203,12 @@ async fn fetch_iso<P: AsRef<Path>>(
                 shutdown_check(&cancel)?;
 
                 Ok::<PathBuf, RecoveryError>(iso_path)
-            })()
+            }
             .await?;
 
             (build, version, iso)
         }
-        UpgradeMethod::FromFile(ref _path) => {
+        UpgradeMethod::FromFile(_path) => {
             unimplemented!();
         }
     };
@@ -203,11 +220,11 @@ async fn fetch_iso<P: AsRef<Path>>(
 
     emit_recovery_event(&sender, RecoveryEvent::Syncing);
     let tempdir = tempfile::tempdir().map_err(RecoveryError::TempDir)?;
-    let _iso_mount = Mount::builder()
+    let iso_mount = Mount::builder()
         .fstype("iso9660")
         .flags(MountFlags::RDONLY)
-        .mount(iso, tempdir.path())
-        .context("failed to mount recovery ISO")?
+        .mount(&iso, tempdir.path())
+        .map_err(RecoveryError::MountIso)?
         .into_unmount_drop(UnmountFlags::DETACH);
 
     let disk = tempdir.path().join(".disk");
@@ -228,7 +245,7 @@ async fn fetch_iso<P: AsRef<Path>>(
         ..args(&["-KLavc", "--inplace", "--delete"]);
     };
 
-    cmd.status().await.context("rsync failed to copy")?;
+    cmd.status().await.map_err(RecoveryError::Copy)?;
 
     let mut cmd = cascade! {
         Command::new("rsync");
@@ -237,14 +254,21 @@ async fn fetch_iso<P: AsRef<Path>>(
         ..args(&["-KLavc", "--inplace", "--delete"]);
     };
 
-    cmd.status().await.context("rsync failed to copy casper")?;
+    cmd.status().await.map_err(RecoveryError::Copy)?;
 
     let cp1 = crate::misc::cp(&casper_initrd, &efi_initrd);
     let cp2 = crate::misc::cp(&casper_vmlinuz, &efi_vmlinuz);
 
-    futures::future::try_join(cp1, cp2).await.context("failed to copy kernel to recovery")?;
+    futures::future::try_join(cp1, cp2)
+        .await
+        .map_err(RecoveryError::CopyKernel)?;
+
+    _ = crate::repair::recovery::apply_dracut_boot_options();
 
     emit_recovery_event(&sender, RecoveryEvent::Complete);
+
+    drop(iso_mount);
+    _ = std::fs::remove_file(&iso);
 
     Ok(Some((version, build)))
 }
@@ -269,7 +293,10 @@ async fn from_remote(
     info!("downloading ISO from remote at {} to {:?}", url, path);
 
     let checksum = Checksum::try_from(SumStr::Sha256(checksum_str)).map_err(|source| {
-        RecoveryError::ChecksumInvalid { checksum: checksum_str.to_owned(), source }
+        RecoveryError::ChecksumInvalid {
+            checksum: checksum_str.to_owned(),
+            source,
+        }
     })?;
 
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -302,7 +329,10 @@ async fn from_remote(
             // Fetch the ISO to `dest`
             .request(urls, dest, Arc::new(()))
             .await
-            .map_err(|source| RecoveryError::Fetch { url: url.into(), source })?;
+            .map_err(|source| RecoveryError::Fetch {
+                url: url.into(),
+                source,
+            })?;
 
         info!("fetched recovery ISO. Now validating checksum.");
 
@@ -312,7 +342,10 @@ async fn from_remote(
             let _ = sender.send(SignalEvent::RecoveryUpgradeEvent(RecoveryEvent::Verifying));
             let result = checksum
                 .validate(file, &mut vec![0u8; 16 * 1024])
-                .map_err(|source| RecoveryError::Checksum { path: path_.clone(), source });
+                .map_err(|source| RecoveryError::Checksum {
+                    path: path_.clone(),
+                    source,
+                });
 
             if result.is_err() {
                 let _ = std::fs::remove_file(&path_);

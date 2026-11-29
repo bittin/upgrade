@@ -1,10 +1,22 @@
-use crate::{
-    release_architecture::ReleaseArchError, repair::RepairError, ubuntu_version::VersionError,
-};
+use crate::process::CommandErr;
+use crate::release::{DracutError, systemd};
+use crate::release_architecture::ReleaseArchError;
+use crate::repair::RepairError;
+use crate::ubuntu_version::VersionError;
 use std::io;
 
 pub type RelResult<T> = Result<T, ReleaseError>;
 use thiserror::Error;
+
+error_set::error_set! {
+    RecoveryConfError := {
+        #[display("failed to open the recovery configuration file")]
+        ConfOpen(io::Error),
+
+        #[display("failed to update the recovery configuration file")]
+        ConfUpdate(io::Error),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ReleaseError {
@@ -43,6 +55,9 @@ pub enum ReleaseError {
     #[error("failed to downgrade packages")]
     Downgrade(#[source] anyhow::Error),
 
+    #[error("failed to create dracut configs")]
+    DracutConfig(#[source] DracutError),
+
     #[error("status for `apt-get install -f` failed")]
     FixBroken(#[source] io::Error),
 
@@ -68,13 +83,7 @@ pub enum ReleaseError {
     ReadingPartitions(#[source] io::Error),
 
     #[error("error updating recovery configuration file")]
-    RecoveryConf(#[source] anyhow::Error),
-
-    #[error("failed to open the recovery configuration file")]
-    RecoveryConfOpen(#[source] io::Error),
-
-    #[error("failed to update the recovery configuration file")]
-    RecoveryUpdate(#[source] io::Error),
+    RecoveryConf(#[source] RecoveryConfError),
 
     #[error("recovery parttiion was not found")]
     RecoveryNotFound,
@@ -94,14 +103,23 @@ pub enum ReleaseError {
     #[error("failed to apply system repair before upgrade")]
     Repair(#[from] RepairError),
 
+    #[error("failed to set default boot entry to current: {why}")]
+    SetDefaultBoot { why: systemd::Error },
+
     #[error("failure to simulate upgrade")]
     Simulation(#[source] io::Error),
 
     #[error("files required for systemd upgrade are missing: {:?}", _0)]
     SystemdUpgradeFilesMissing(Vec<&'static str>),
 
+    #[error("unknown release codename for {codename}")]
+    UnknownCodename { codename: String },
+
     #[error("failed to unhold the pop-upgrade package")]
     UnholdPopUpgrade(#[source] io::Error),
+
+    #[error("failed to update initramfs before upgrade")]
+    UpdateInitramfs(#[source] CommandErr),
 
     #[error("failed to perform apt upgrade of the current release")]
     Upgrade(#[source] io::Error),
@@ -116,7 +134,7 @@ pub enum ReleaseError {
     StartupFileCreation(#[source] io::Error),
 
     #[error("failed to modify systemd-boot configuration: {}", _0)]
-    SystemdBoot(anyhow::Error),
+    SystemdBoot(systemd::Error),
 
     #[error(
         "attempted recovery-based upgrade method, but the systemd efi loader path was not found"
